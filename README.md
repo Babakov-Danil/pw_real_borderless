@@ -8,6 +8,9 @@
 - Автоматическое исправление новых окон в фоне.
 - Полный откат к стандартным рамкам окна.
 - Работа в системном трее.
+<img width="1825" height="1050" alt="image" src="https://github.com/user-attachments/assets/f06719d7-3ab4-4d71-bd66-40be2ca6abf4" />
+<img width="396" height="361" alt="image" src="https://github.com/user-attachments/assets/46299159-13cf-4dd9-81a1-6f17617f486b" />
+
 
 ## Сборка из исходников
 Требуется установленный [Rust](https://rustup.rs) (Windows):

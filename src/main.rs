@@ -13,13 +13,13 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, EnumWindows, FindWindowW, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
-    SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_EX_TOPMOST,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+    AdjustWindowRectEx, EnumWindows, FindWindowW, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
 };
 
 const TARGET_PROCESS: &str = "elementclient_64.exe";
@@ -28,7 +28,9 @@ const TARGET_PROCESS: &str = "elementclient_64.exe";
 struct FixSettings {
     remove_caption: bool,
     lock_resize: bool,
-    fullscreen_windowed: bool,
+    move_to_coords: bool,
+    target_x: i32,
+    target_y: i32,
     always_on_top: bool,
 }
 
@@ -37,7 +39,9 @@ impl Default for FixSettings {
         Self {
             remove_caption: true,
             lock_resize: true,
-            fullscreen_windowed: false,
+            move_to_coords: false,
+            target_x: 0,
+            target_y: 0,
             always_on_top: false,
         }
     }
@@ -55,6 +59,7 @@ struct AppState {
     modified_windows: HashMap<isize, WindowBackup>,
     status_text: String,
     should_exit: bool,
+    picking_coords: bool,
 }
 
 fn restore_own_window() {
@@ -69,6 +74,52 @@ fn restore_own_window() {
     }
 }
 
+/// Запускает разовый фоновый поток для захвата следующего клика ЛКМ на экране
+fn start_coord_picker(state: Arc<Mutex<AppState>>) {
+    {
+        let mut st = state.lock().unwrap();
+        if st.picking_coords {
+            return;
+        }
+        st.picking_coords = true;
+        st.status_text = "Кликните ЛКМ в нужное место (ESC — отмена)...".to_string();
+    }
+
+    thread::spawn(move || {
+        unsafe {
+            // 1. Ждем, пока пользователь отпустит ЛКМ после нажатия на кнопку в GUI
+            while (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+                thread::sleep(Duration::from_millis(15));
+            }
+
+            // 2. Ждем нового нажатия ЛКМ или отмены по ESC
+            loop {
+                if (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 {
+                    let mut st = state.lock().unwrap();
+                    st.picking_coords = false;
+                    st.status_text = "Выбор координат отменен".to_string();
+                    break;
+                }
+
+                if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let mut st = state.lock().unwrap();
+                        st.settings.target_x = pt.x;
+                        st.settings.target_y = pt.y;
+                        st.settings.move_to_coords = true;
+                        st.picking_coords = false;
+                        st.status_text = format!("Выбраны координаты: X={}, Y={}", pt.x, pt.y);
+                    }
+                    break;
+                }
+
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+}
+
 fn main() -> eframe::Result<()> {
     let state = Arc::new(Mutex::new(AppState {
         auto_fix: false,
@@ -76,6 +127,7 @@ fn main() -> eframe::Result<()> {
         modified_windows: HashMap::new(),
         status_text: "Готов к работе".to_string(),
         should_exit: false,
+        picking_coords: false,
     }));
 
     let bg_state = Arc::clone(&state);
@@ -146,7 +198,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([380.0, 315.0])
+            .with_inner_size([390.0, 335.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -188,9 +240,9 @@ impl eframe::App for PwHelperApp {
             }
         }
 
-        let (current_auto, mut settings) = {
+        let (current_auto, mut settings, is_picking) = {
             let st = self.state.lock().unwrap();
-            (st.auto_fix, st.settings)
+            (st.auto_fix, st.settings, st.picking_coords)
         };
 
         if self.item_auto.is_checked() != current_auto {
@@ -222,32 +274,60 @@ impl eframe::App for PwHelperApp {
 
             let mut settings_changed = false;
             settings_changed |= ui
-                .checkbox(
-                    &mut settings.remove_caption,
-                    "Убрать шапку и кнопки управления",
-                )
+                .checkbox(&mut settings.remove_caption, "Убрать шапку и кнопки управления")
                 .changed();
             settings_changed |= ui
-                .checkbox(
-                    &mut settings.lock_resize,
-                    "Запретить изменение размеров мышью",
-                )
-                .changed();
-            settings_changed |= ui
-                .checkbox(
-                    &mut settings.fullscreen_windowed,
-                    "Растянуть на весь экран (0, 0)",
-                )
+                .checkbox(&mut settings.lock_resize, "Запретить изменение размеров мышью")
                 .changed();
             settings_changed |= ui
                 .checkbox(&mut settings.always_on_top, "Поверх всех окон")
                 .changed();
+            settings_changed |= ui
+                .checkbox(&mut settings.move_to_coords, "Переместить в координаты:")
+                .changed();
+
+            // Строка настройки координат X, Y и кнопки выбора кликом
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label("X:");
+                settings_changed |= ui
+                    .add(egui::DragValue::new(&mut settings.target_x).speed(1.0))
+                    .changed();
+                ui.label("Y:");
+                settings_changed |= ui
+                    .add(egui::DragValue::new(&mut settings.target_y).speed(1.0))
+                    .changed();
+
+                let pick_btn_text = if is_picking {
+                    "Жду клик..."
+                } else {
+                    "Указать кликом"
+                };
+
+                if ui
+                    .add_enabled(!is_picking, egui::Button::new(pick_btn_text))
+                    .clicked()
+                {
+                    start_coord_picker(Arc::clone(&self.state));
+                }
+
+                if ui
+                    .button("0, 0")
+                    .on_hover_text("Сбросить в левый верхний угол")
+                    .clicked()
+                {
+                    settings.target_x = 0;
+                    settings.target_y = 0;
+                    settings.move_to_coords = true;
+                    settings_changed = true;
+                }
+            });
 
             if settings_changed {
                 self.state.lock().unwrap().settings = settings;
             }
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             ui.columns(2, |cols| {
                 if cols[0]
@@ -306,7 +386,11 @@ impl eframe::App for PwHelperApp {
             ui.label(format!("Статус: {} (активных окон: {})", status, count));
         });
 
-        ctx.request_repaint_after(Duration::from_secs(1));
+        if is_picking {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 }
 
@@ -424,61 +508,70 @@ fn apply_fix_to_all(state: &Arc<Mutex<AppState>>, is_auto: bool) {
             let current_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let is_already_topmost = (current_ex_style & WS_EX_TOPMOST.0) != 0;
 
-            let need_style_change = (current_style & (flags_to_remove as isize)) != 0;
-            let need_topmost_change = settings.always_on_top != is_already_topmost;
-
-            if is_auto && !need_style_change && !need_topmost_change {
-                continue;
-            }
-
             let mut win_rect = RECT::default();
             if GetWindowRect(hwnd, &mut win_rect).is_err() {
                 continue;
             }
 
-            {
-                let mut st = state.lock().unwrap();
-                st.modified_windows.entry(hwnd_key).or_insert(WindowBackup {
-                    style: current_style,
-                    rect: win_rect,
-                    was_topmost: is_already_topmost,
-                });
+            let mut client_rect = RECT::default();
+            if GetClientRect(hwnd, &mut client_rect).is_err() {
+                continue;
+            }
+            let mut top_left = POINT { x: 0, y: 0 };
+            if !ClientToScreen(hwnd, &mut top_left).as_bool() {
+                continue;
             }
 
-            let (target_x, target_y, target_w, target_h) = if settings.fullscreen_windowed {
-                let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                (0, 0, screen_w, screen_h)
+            // Целевая позиция левого верхнего угла клиентской области
+            let base_x = if settings.move_to_coords {
+                settings.target_x
             } else {
-                let mut client_rect = RECT::default();
-                if GetClientRect(hwnd, &mut client_rect).is_err() {
-                    continue;
-                }
-                let mut top_left = POINT { x: 0, y: 0 };
-                if !ClientToScreen(hwnd, &mut top_left).as_bool() {
-                    continue;
-                }
-
-                let new_style_u32 = (current_style & !(flags_to_remove as isize)) as u32;
-                let mut adjusted = RECT {
-                    left: top_left.x,
-                    top: top_left.y,
-                    right: top_left.x + (client_rect.right - client_rect.left),
-                    bottom: top_left.y + (client_rect.bottom - client_rect.top),
-                };
-                let _ = AdjustWindowRectEx(
-                    &mut adjusted,
-                    WINDOW_STYLE(new_style_u32),
-                    false,
-                    WINDOW_EX_STYLE(current_ex_style),
-                );
-                (
-                    adjusted.left,
-                    adjusted.top,
-                    adjusted.right - adjusted.left,
-                    adjusted.bottom - adjusted.top,
-                )
+                top_left.x
             };
+            let base_y = if settings.move_to_coords {
+                settings.target_y
+            } else {
+                top_left.y
+            };
+
+            let new_style_u32 = (current_style & !(flags_to_remove as isize)) as u32;
+            let mut adjusted = RECT {
+                left: base_x,
+                top: base_y,
+                right: base_x + (client_rect.right - client_rect.left),
+                bottom: base_y + (client_rect.bottom - client_rect.top),
+            };
+            let _ = AdjustWindowRectEx(
+                &mut adjusted,
+                WINDOW_STYLE(new_style_u32),
+                false,
+                WINDOW_EX_STYLE(current_ex_style),
+            );
+
+            let target_x = adjusted.left;
+            let target_y = adjusted.top;
+            let target_w = adjusted.right - adjusted.left;
+            let target_h = adjusted.bottom - adjusted.top;
+
+            let need_style_change = (current_style & (flags_to_remove as isize)) != 0;
+            let need_topmost_change = settings.always_on_top != is_already_topmost;
+            let need_move = settings.move_to_coords
+                && (win_rect.left != target_x || win_rect.top != target_y);
+
+            if is_auto && !need_style_change && !need_topmost_change && !need_move {
+                continue;
+            }
+
+            {
+                let mut st = state.lock().unwrap();
+                st.modified_windows
+                    .entry(hwnd_key)
+                    .or_insert(WindowBackup {
+                        style: current_style,
+                        rect: win_rect,
+                        was_topmost: is_already_topmost,
+                    });
+            }
 
             let new_style = current_style & !(flags_to_remove as isize);
             SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);

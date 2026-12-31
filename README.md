@@ -1,6 +1,6 @@
 # PW Borderless Helper
 
-Небольшая утилита на Rust для перевода окон клиента **Perfect World** (`elementclient_64.exe`) в режим без рамок (Borderless) без растягивания и сдвига игровой области.
+Небольшая утилита на Rust для перевода окон клиента **Perfect World** (`elementclient_64.exe`) в настоящий режим без рамок (Borderless).
 
 ## Возможности
 - Удаление шапки окна и блокировка изменения размеров (`WS_CAPTION`, `WS_THICKFRAME`).
